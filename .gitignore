@@ -1,0 +1,13 @@
+# data and databases
+nfl-bdb-27-data/
+*.duckdb
+*.duckdb.wal
+
+# secrets
+.env
+kaggle.json
+
+# clutter
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store

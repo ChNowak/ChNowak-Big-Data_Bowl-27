@@ -1,0 +1,278 @@
+"""Bronze / silver / gold pipeline for NFL Big Data Bowl 2027, using DuckDB.
+
+    pip install duckdb
+    python medallion-pipeline.py --data nfl-bdb-27-data --db bdb.duckdb
+"""
+import argparse
+from pathlib import Path
+
+import duckdb
+
+SOURCES = ["combine_results", "combine_tracking", "game_tracking_2023",
+           "game_tracking_2024", "game_tracking_2025", "games",
+           "player_career_successes", "player_play", "players"]
+
+# Columns that must stay text even if their values look numeric
+TEXT_COLS = {"event_id", "game_clock", "play_description", "event", "route_ran",
+             "coverage_assignment", "coverage_assignment_at_snap"}
+
+
+def build_bronze(con, data_dir):
+    """Raw copy of each CSV: every column is text, nothing is changed."""
+    for name in SOURCES:
+        path = (data_dir / f"{name}.csv").as_posix().replace("'", "''")
+        con.execute(f"""
+            CREATE OR REPLACE TABLE bronze.{name} AS
+            SELECT * FROM read_csv('{path}', header=true, all_varchar=true,
+                                   delim=',', quote='"', escape='"')
+        """)
+        print(f"bronze.{name}: {count(con, 'bronze.' + name):,} rows")
+
+
+def count(con, table):
+    return con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+def typed_select(con, table):
+    """Return a SELECT that turns 'NA'/'' into NULL and casts each column.
+    Types are inferred from ALL rows, not a sample."""
+    cols = [r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()]
+    clean = {c: f"""nullif(nullif(trim("{c}"), 'NA'), '')""" for c in cols}
+    types = ["BOOLEAN", "BIGINT", "DOUBLE", "DATE", "TIMESTAMP"]
+
+    checks = []
+    for c in cols:
+        v = clean[c]
+        checks.append(f"count({v})")
+        checks.append(f"count(*) FILTER (WHERE upper({v}) IN ('TRUE','FALSE'))")
+        checks.append(f"count(*) FILTER (WHERE regexp_full_match({v}, '-?[0-9]+'))")
+        checks.append(f"count(TRY_CAST({v} AS DOUBLE))")
+        checks.append(f"count(*) FILTER (WHERE regexp_full_match({v}, '[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}'))")
+        checks.append(f"count(*) FILTER (WHERE regexp_matches({v}, '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T') AND TRY_CAST({v} AS TIMESTAMP) IS NOT NULL)")
+    stats = con.execute(f"SELECT {', '.join(checks)} FROM {table}").fetchone()
+
+    exprs = []
+    for i, c in enumerate(cols):
+        n, *matches = stats[i * 6: i * 6 + 6]
+        if c in TEXT_COLS:
+            dtype = "VARCHAR"
+        elif n == 0:
+            dtype = "DOUBLE"
+        else:
+            dtype = next((t for t, m in zip(types, matches) if m == n), "VARCHAR")
+        exprs.append(f'TRY_CAST({clean[c]} AS {dtype}) AS "{c}"')
+    return f"SELECT DISTINCT {', '.join(exprs)} FROM {table}"
+
+
+def position_group(col):
+    return f"""CASE
+        WHEN {col} IN ('T','G','C','OL','OT','OG','INTERIOR_LINE') THEN 'OL'
+        WHEN {col} IN ('DE','DT','NT','DL','EDGE') THEN 'DL_EDGE'
+        WHEN {col} IN ('LB','ILB','OLB','MLB') THEN 'LB'
+        WHEN {col} IN ('CB','S','FS','SS','DB','SAF') THEN 'DB'
+        WHEN {col} IN ('WR','SLOT_WR') THEN 'WR'
+        WHEN {col} IN ('RB','FB','HB') THEN 'RB'
+        ELSE {col} END"""
+
+
+def build_silver(con):
+    for name in SOURCES:
+        con.execute(f"CREATE OR REPLACE TEMP TABLE t_{name} AS {typed_select(con, 'bronze.' + name)}")
+
+    con.execute(f"""
+    CREATE OR REPLACE TABLE silver.players AS
+    SELECT *, {position_group('nfl_position')} AS position_group,
+           draft_round IS NULL AS is_undrafted,
+           date_diff('day', birth_date, make_date(draft_year, 4, 27)) / 365.25 AS approx_age_at_draft
+    FROM t_players;
+
+    CREATE OR REPLACE TABLE silver.combine_results AS
+    SELECT *, {position_group('combine_position')} AS position_group,
+           703 * combine_weight / pow(combine_height, 2) AS bmi,
+           combine_weight * 200 / pow(forty, 4) AS speed_score
+    FROM t_combine_results;
+
+    CREATE OR REPLACE TABLE silver.player_career_successes AS
+    SELECT *,
+           career_offensive_snaps + career_defensive_snaps AS career_scrimmage_snaps,
+           career_games_started / nullif(career_games_active, 0) AS start_rate,
+           ap_all_pro_1st_team + ap_all_pro_2nd_team + pro_bowl_original_ballot > 0 AS has_honor
+    FROM t_player_career_successes;
+
+    CREATE OR REPLACE TABLE silver.games AS
+    SELECT *, visitor_team_abbr || ' @ ' || home_team_abbr AS matchup,
+           season_type = 'REG' AS is_regular_season
+    FROM t_games;
+
+    CREATE OR REPLACE TABLE silver.player_play AS
+    SELECT p.* EXCLUDE (visitor_team_win_probility_added),
+           p.visitor_team_win_probility_added AS visitor_team_win_probability_added,
+           {position_group('p.lined_up_position')} AS position_group,
+           coalesce(p.play_nullified_by_penalty = 'Y', false) AS is_nullified,
+           CASE p.pass_result WHEN 'C' THEN 'complete' WHEN 'I' THEN 'incomplete'
+                WHEN 'IN' THEN 'interception' WHEN 'S' THEN 'sack'
+                WHEN 'R' THEN 'scramble' ELSE p.pass_result END AS pass_result_desc,
+           split_part(p.game_clock, ':', 1)::INT * 60
+             + split_part(p.game_clock, ':', 2)::INT AS game_clock_seconds,
+           p.yards_after_catch - p.expected_yards_after_catch AS yac_over_expected
+    FROM t_player_play p;
+
+    CREATE OR REPLACE TABLE silver.combine_tracking AS
+    WITH w AS (
+        SELECT *, s * 2.04545 AS speed_mph,
+               epoch(time) - epoch(min(time) OVER rep) AS seconds_from_start,
+               (s - lag(s) OVER ordered) / nullif(epoch(time) - epoch(lag(time) OVER ordered), 0)
+                   AS signed_accel
+        FROM t_combine_tracking
+        WINDOW rep AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt),
+               ordered AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt ORDER BY time)
+    )
+    SELECT * FROM w;
+
+    -- One table for all seasons. The *_std columns assume raw coordinates are NOT
+    -- already flipped so the offense moves right. Verify by plotting a few plays.
+    CREATE OR REPLACE TABLE silver.game_tracking AS
+    WITH raw AS (
+        SELECT * FROM t_game_tracking_2023
+        UNION ALL BY NAME SELECT * FROM t_game_tracking_2024
+        UNION ALL BY NAME SELECT * FROM t_game_tracking_2025
+    ), direction AS (
+        SELECT game_id, play_id, any_value(play_direction) AS play_direction
+        FROM t_player_play GROUP BY ALL
+    )
+    SELECT r.*, g.season, g.season_type, d.play_direction,
+           r.s * 2.04545 AS speed_mph,
+           CASE WHEN d.play_direction = 'left' THEN 120 - r.x ELSE r.x END AS x_std,
+           CASE WHEN d.play_direction = 'left' THEN 160/3 - r.y ELSE r.y END AS y_std,
+           CASE WHEN d.play_direction = 'left' THEN (r.o + 180) % 360 ELSE r.o END AS o_std,
+           CASE WHEN d.play_direction = 'left' THEN (r.dir + 180) % 360 ELSE r.dir END AS dir_std
+    FROM raw r
+    LEFT JOIN silver.games g USING (game_id)
+    LEFT JOIN direction d USING (game_id, play_id);
+    """)
+
+
+def build_gold(con):
+    con.execute("""
+    -- One row per Combine rep
+    CREATE OR REPLACE TABLE gold.combine_rep AS
+    SELECT nfl_id, draft_year, event_id, drill_type, drill_name, attempt,
+           max(seconds_from_start) AS duration_s,
+           sum(dis) AS distance_yd,
+           max(s) AS max_speed,
+           arg_max(seconds_from_start, s) AS time_to_max_speed,
+           max(signed_accel) AS max_accel,
+           greatest(-min(signed_accel), 0) AS max_decel
+    FROM silver.combine_tracking
+    WHERE entity_type = 'PLAYER'
+    GROUP BY ALL;
+
+    -- One row per player and drill
+    CREATE OR REPLACE TABLE gold.combine_player_drill AS
+    SELECT nfl_id, drill_type, drill_name, count(*) AS reps,
+           max(max_speed) AS best_max_speed,
+           median(max_accel) AS median_max_accel,
+           median(max_decel) AS median_max_decel
+    FROM gold.combine_rep
+    GROUP BY ALL;
+
+    -- One row per player per regular-season play (includes pre-snap frames)
+    CREATE OR REPLACE TABLE gold.game_player_play_movement AS
+    SELECT season, game_id, play_id, nfl_id,
+           max(s) AS max_speed, max(a) AS max_accel, sum(dis) AS distance_yd
+    FROM silver.game_tracking
+    WHERE season_type = 'REG' AND nfl_id IS NOT NULL
+    GROUP BY ALL;
+
+    -- Regular season only, nullified plays removed
+    CREATE OR REPLACE TABLE gold.player_season AS
+    WITH plays AS (
+        SELECT p.*, g.season
+        FROM silver.player_play p
+        JOIN silver.games g USING (game_id)
+        WHERE g.is_regular_season AND NOT p.is_nullified
+    ), stats AS (
+        SELECT nfl_id, season,
+               count(*) AS plays,
+               count(DISTINCT game_id) AS games,
+               sum(target::INT) AS targets,
+               sum(rec_yards) AS rec_yards,
+               sum(rush_yards) AS rush_yards,
+               avg(separation_at_pass_forward) AS avg_separation,
+               avg(yac_over_expected) AS avg_yac_over_expected,
+               sum(tackle::INT) AS tackles,
+               sum(sack::INT) AS sacks,
+               avg(pressure_allowed::INT) AS pressure_allowed_rate,
+               avg(player_get_off) AS avg_get_off
+        FROM plays GROUP BY ALL
+    ), movement AS (
+        SELECT m.nfl_id, m.season,
+               quantile_cont(m.max_speed, 0.95) AS p95_play_max_speed,
+               quantile_cont(m.max_accel, 0.95) AS p95_play_max_accel
+        FROM gold.game_player_play_movement m
+        SEMI JOIN plays USING (game_id, play_id, nfl_id)
+        GROUP BY ALL
+    )
+    SELECT * FROM stats LEFT JOIN movement USING (nfl_id, season);
+
+    -- One row per player: the starting point for modelling
+    CREATE OR REPLACE TABLE gold.player_model AS
+    WITH combine AS (
+        -- Pooled over all drills. Use combine_player_drill for drill-specific work.
+        SELECT nfl_id, count(*) AS combine_reps,
+               max(best_max_speed) AS combine_top_speed,
+               max(median_max_accel) AS combine_accel,
+               max(median_max_decel) AS combine_decel
+        FROM gold.combine_player_drill GROUP BY nfl_id
+    ), nfl AS (
+        SELECT nfl_id, sum(plays) AS reg_plays, count(*) AS seasons_played,
+               max(p95_play_max_speed) AS game_top_speed_p95
+        FROM gold.player_season GROUP BY nfl_id
+    )
+    SELECT p.*,
+           r.* EXCLUDE (nfl_id, draft_year, position_group),
+           k.* EXCLUDE (nfl_id),
+           c.* EXCLUDE (nfl_id),
+           n.* EXCLUDE (nfl_id)
+    FROM silver.players p
+    LEFT JOIN silver.combine_results r USING (nfl_id)
+    LEFT JOIN silver.player_career_successes k USING (nfl_id)
+    LEFT JOIN combine c USING (nfl_id)
+    LEFT JOIN nfl n USING (nfl_id);
+    """)
+
+
+def check_keys(con):
+    """Warn if a table that should be one row per key is not."""
+    keys = {
+        "silver.players": "nfl_id",
+        "silver.combine_results": "nfl_id",
+        "silver.player_career_successes": "nfl_id",
+        "silver.games": "game_id",
+        "silver.player_play": "game_id, play_id, nfl_id",
+        "silver.game_tracking": "game_id, play_id, nfl_id, time",
+        "gold.player_model": "nfl_id",
+    }
+    for table, key in keys.items():
+        dupes = count(con, f"(SELECT {key} FROM {table} GROUP BY {key} HAVING count(*) > 1)")
+        print(f"{table}: {count(con, table):,} rows, {'OK' if not dupes else f'{dupes:,} DUPLICATE KEYS'}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=".", type=Path)
+    ap.add_argument("--db", default="bdb.duckdb")
+    args = ap.parse_args()
+
+    con = duckdb.connect(args.db)
+    for schema in ("bronze", "silver", "gold"):
+        con.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+    build_bronze(con, args.data)
+    build_silver(con)
+    build_gold(con)
+    check_keys(con)
+    con.close()
+
+
+if __name__ == "__main__":
+    main()
