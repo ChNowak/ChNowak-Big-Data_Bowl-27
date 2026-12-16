@@ -219,7 +219,7 @@ def build_gold(con):
     CREATE OR REPLACE TABLE gold.player_model AS
     WITH combine AS (
         -- Pooled over all drills. Use combine_player_drill for drill-specific work.
-        SELECT nfl_id, count(*) AS combine_reps,
+        SELECT nfl_id, sum(reps) AS combine_reps,
                max(best_max_speed) AS combine_top_speed,
                max(median_max_accel) AS combine_accel,
                max(median_max_decel) AS combine_decel
