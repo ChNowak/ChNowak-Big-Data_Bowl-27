@@ -233,12 +233,21 @@ def build_gold(con):
            r.* EXCLUDE (nfl_id, draft_year, position_group),
            k.* EXCLUDE (nfl_id),
            c.* EXCLUDE (nfl_id),
-           n.* EXCLUDE (nfl_id)
+           n.* EXCLUDE (nfl_id),
+           -- Seasons available since the draft, including ones with no snaps
+           last.season - p.draft_year + 1 AS eligible_seasons,
+           coalesce(n.reg_plays, 0) / nullif(last.season - p.draft_year + 1, 0)
+               AS reg_plays_per_season,
+           coalesce(rk.plays, 0) AS rookie_reg_plays
     FROM silver.players p
     LEFT JOIN silver.combine_results r USING (nfl_id)
     LEFT JOIN silver.player_career_successes k USING (nfl_id)
     LEFT JOIN combine c USING (nfl_id)
-    LEFT JOIN nfl n USING (nfl_id);
+    LEFT JOIN nfl n USING (nfl_id)
+    CROSS JOIN (SELECT max(season) AS season FROM silver.games
+                WHERE is_regular_season) last
+    LEFT JOIN gold.player_season rk
+           ON rk.nfl_id = p.nfl_id AND rk.season = p.draft_year;
     """)
 
 
