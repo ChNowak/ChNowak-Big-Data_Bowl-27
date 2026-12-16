@@ -5,7 +5,6 @@
 """
 import argparse
 from pathlib import Path
-
 import duckdb
 
 SOURCES = ["combine_results", "combine_tracking", "game_tracking_2023",
