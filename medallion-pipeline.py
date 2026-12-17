@@ -18,7 +18,6 @@ TEXT_COLS = {"event_id", "game_clock", "play_description", "event", "route_ran",
 
 SMOOTH_HALF_WINDOW = 2     # 2 frames each side = 5-frame average
 MIN_DRILL_COVERAGE = 0.60  # share of a position group, required in every draft year
-MIN_GROUP_PLAYERS = 10     # position groups smaller than this get no model table (RB has 2)
 
 # Same drill, different spelling across draft years. Confirmed: each pair never
 # appears in the same year under both names (except OVER_THE_SHOULDER_ADJUST in 2023).
@@ -342,9 +341,7 @@ def build_position_tables(con):
     for (name,) in old.fetchall():
         con.execute(f'DROP TABLE gold."{name}"')
 
-    groups = con.execute(f"""SELECT position_group FROM silver.players
-                            WHERE position_group IS NOT NULL
-                            GROUP BY 1 HAVING count(*) >= {MIN_GROUP_PLAYERS} ORDER BY 1""").fetchall()
+    groups = con.execute("SELECT DISTINCT position_group FROM reps ORDER BY 1").fetchall()
     for (group,) in groups:
         drills = [r[0] for r in con.execute(
             """SELECT drill FROM gold.combine_drill_coverage
