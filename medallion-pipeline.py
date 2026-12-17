@@ -4,6 +4,7 @@
     python medallion-pipeline.py --data nfl-bdb-27-data --db bdb.duckdb
 """
 import argparse
+import re
 from pathlib import Path
 import duckdb
 
@@ -14,6 +15,22 @@ SOURCES = ["combine_results", "combine_tracking", "game_tracking_2023",
 # Columns that must stay text even if their values look numeric
 TEXT_COLS = {"event_id", "game_clock", "play_description", "event", "route_ran",
              "coverage_assignment", "coverage_assignment_at_snap"}
+
+SMOOTH_HALF_WINDOW = 2     # 2 frames each side = 5-frame average
+MIN_DRILL_COVERAGE = 0.60  # share of a position group, required in every draft year
+MIN_GROUP_PLAYERS = 10     # position groups smaller than this get no model table (RB has 2)
+
+# Same drill, different spelling across draft years. Confirmed: each pair never
+# appears in the same year under both names (except OVER_THE_SHOULDER_ADJUST in 2023).
+DRILL_ALIASES = {
+    "SPEED_OUT_LEFT": "SPEED_OUT_ROUTE_LEFT",
+    "OVER_THE_SHOULDER_ADJUST": "OVER_SHOULDER_ADJUST",
+    "PASS_PRO-MIRROR_DRILL": "PASS_PRO_MIRROR_DRILL",
+    "LINE": "LINE_DRILL",
+}
+ALIAS_CASE = ("CASE drill_name "
+              + " ".join(f"WHEN '{k}' THEN '{v}'" for k, v in DRILL_ALIASES.items())
+              + " ELSE drill_name END")
 
 
 def build_bronze(con, data_dir):
@@ -116,17 +133,27 @@ def build_silver(con):
            p.yards_after_catch - p.expected_yards_after_catch AS yac_over_expected
     FROM t_player_play p;
 
+    -- drill_name is standardized (see DRILL_ALIASES); the original is kept in drill_name_raw
     CREATE OR REPLACE TABLE silver.combine_tracking AS
-    WITH w AS (
-        SELECT *, s * 2.04545 AS speed_mph,
-               epoch(time) - epoch(min(time) OVER rep) AS seconds_from_start,
-               (s - lag(s) OVER ordered) / nullif(epoch(time) - epoch(lag(time) OVER ordered), 0)
-                   AS signed_accel
-        FROM t_combine_tracking
-        WINDOW rep AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt),
-               ordered AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt ORDER BY time)
+    WITH renamed AS (
+        SELECT *, drill_name AS drill_name_raw FROM t_combine_tracking
+    ), fixed AS (
+        SELECT * REPLACE ({ALIAS_CASE} AS drill_name) FROM renamed
+    ), smoothed AS (
+        SELECT *, avg(s) OVER (
+                   PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt
+                   ORDER BY time
+                   ROWS BETWEEN {SMOOTH_HALF_WINDOW} PRECEDING
+                            AND {SMOOTH_HALF_WINDOW} FOLLOWING) AS s_smooth
+        FROM fixed
     )
-    SELECT * FROM w;
+    SELECT *, s * 2.04545 AS speed_mph,
+           epoch(time) - epoch(min(time) OVER rep) AS seconds_from_start,
+           (s_smooth - lag(s_smooth) OVER ordered)
+               / nullif(epoch(time) - epoch(lag(time) OVER ordered), 0) AS signed_accel
+    FROM smoothed
+    WINDOW rep AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt),
+           ordered AS (PARTITION BY event_id, entity_type, nfl_id, drill_name, attempt ORDER BY time);
 
     -- One table for all seasons. The *_std columns assume raw coordinates are NOT
     -- already flipped so the offense moves right. Verify by plotting a few plays.
@@ -158,8 +185,8 @@ def build_gold(con):
     SELECT nfl_id, draft_year, event_id, drill_type, drill_name, attempt,
            max(seconds_from_start) AS duration_s,
            sum(dis) AS distance_yd,
-           max(s) AS max_speed,
-           arg_max(seconds_from_start, s) AS time_to_max_speed,
+           max(s_smooth) AS max_speed,
+           arg_max(seconds_from_start, s_smooth) AS time_to_max_speed,
            max(signed_accel) AS max_accel,
            greatest(-min(signed_accel), 0) AS max_decel
     FROM silver.combine_tracking
@@ -250,6 +277,109 @@ def build_gold(con):
     """)
 
 
+def build_position_tables(con):
+    """One wide modelling table per position group, using well-covered drills only."""
+    side = "(^|_)(LEFT|RIGHT)(_|$)"
+    con.execute(f"""
+    CREATE OR REPLACE TEMP TABLE reps AS
+    SELECT r.*, p.position_group,
+           trim(regexp_replace(drill_name, '{side}', '_'), '_') AS drill,
+           nullif(regexp_extract(drill_name, '{side}', 2), '') AS side
+    FROM gold.combine_rep r
+    JOIN silver.players p USING (nfl_id)
+    WHERE p.position_group IS NOT NULL;
+
+    CREATE OR REPLACE TABLE gold.combine_drill_coverage AS
+    WITH totals AS (
+        SELECT position_group, draft_year, count(DISTINCT nfl_id) AS group_players
+        FROM reps GROUP BY ALL
+    ), drills AS (
+        SELECT DISTINCT position_group, drill FROM reps
+    ), counts AS (
+        SELECT position_group, drill, draft_year, count(DISTINCT nfl_id) AS players
+        FROM reps GROUP BY ALL
+    )
+    SELECT position_group, drill,
+           sum(coalesce(c.players, 0)) AS players,
+           sum(coalesce(c.players, 0)) / sum(t.group_players) AS overall_coverage,
+           min(coalesce(c.players, 0) / t.group_players) AS min_year_coverage,
+           min(coalesce(c.players, 0) / t.group_players) >= {MIN_DRILL_COVERAGE} AS is_kept
+    FROM drills d
+    JOIN totals t USING (position_group)
+    LEFT JOIN counts c USING (position_group, drill, draft_year)
+    GROUP BY position_group, drill;
+    """)
+
+    metrics = ["top_speed", "accel", "decel", "time_to_top_speed"]
+    aggs = {"top_speed": "max(max_speed)", "accel": "median(max_accel)",
+            "decel": "median(max_decel)", "time_to_top_speed": "median(time_to_max_speed)"}
+    by_side = ", ".join(f"{a} AS {m}" for m, a in aggs.items())
+    gaps = ", ".join(
+        f"abs(max({m}) FILTER (WHERE side = 'LEFT') - max({m}) FILTER (WHERE side = 'RIGHT'))"
+        f" AS {m}_lr_gap" for m in metrics)
+    pcts = ", ".join(
+        f"CASE WHEN {m} IS NOT NULL THEN percent_rank() OVER (PARTITION BY position_group, drill, "
+        f"draft_year, {m} IS NULL ORDER BY {m}) END AS {m}_pct" for m in metrics)
+
+    con.execute(f"""
+    CREATE OR REPLACE TABLE gold.combine_drill_features AS
+    WITH merged AS (
+        SELECT position_group, nfl_id, draft_year, drill, count(*) AS reps, {by_side}
+        FROM reps GROUP BY ALL
+    ), sides AS (
+        SELECT nfl_id, drill, side, {by_side}
+        FROM reps WHERE side IS NOT NULL GROUP BY ALL
+    ), gap AS (
+        SELECT nfl_id, drill, {gaps} FROM sides GROUP BY ALL
+    )
+    SELECT *, {pcts}
+    FROM merged LEFT JOIN gap USING (nfl_id, drill);
+    """)
+
+    # Remove position tables from earlier runs
+    old = con.execute("""SELECT table_name FROM duckdb_tables()
+                         WHERE schema_name = 'gold' AND table_name LIKE 'model!_%' ESCAPE '!'""")
+    for (name,) in old.fetchall():
+        con.execute(f'DROP TABLE gold."{name}"')
+
+    groups = con.execute(f"""SELECT position_group FROM silver.players
+                            WHERE position_group IS NOT NULL
+                            GROUP BY 1 HAVING count(*) >= {MIN_GROUP_PLAYERS} ORDER BY 1""").fetchall()
+    for (group,) in groups:
+        drills = [r[0] for r in con.execute(
+            """SELECT drill FROM gold.combine_drill_coverage
+               WHERE position_group = ? AND is_kept ORDER BY drill""", [group]).fetchall()]
+        columns = []
+        for drill in drills:
+            mirrored = con.execute(
+                """SELECT count(DISTINCT side) = 2 FROM reps
+                   WHERE position_group = ? AND drill = ?""", [group, drill]).fetchone()[0]
+            features = ["reps"] + metrics + [f"{m}_pct" for m in metrics]
+            if mirrored:
+                features += [f"{m}_lr_gap" for m in metrics]
+            for f in features:
+                columns.append(f"max(d.{f}) FILTER (WHERE d.drill = '{drill}') "
+                               f'AS "{drill.lower()}__{f}"')
+
+        table = "model_" + re.sub(r"[^a-z0-9]+", "_", group.lower())
+        extra = (", " + ", ".join(columns)) if columns else ""
+        con.execute(f"""
+        CREATE TABLE gold."{table}" AS
+        WITH drill_wide AS (
+            SELECT p.nfl_id{extra}
+            FROM silver.players p
+            LEFT JOIN gold.combine_drill_features d USING (nfl_id)
+            WHERE p.position_group = '{group}'
+            GROUP BY p.nfl_id
+        )
+        SELECT m.* EXCLUDE (combine_reps, combine_top_speed, combine_accel, combine_decel),
+               w.* EXCLUDE (nfl_id)
+        FROM gold.player_model m
+        JOIN drill_wide w USING (nfl_id)
+        """)
+        print(f"gold.{table}: {count(con, 'gold.' + table)} players, {len(drills)} drills kept")
+
+
 def check_keys(con):
     """Warn if a table that should be one row per key is not."""
     keys = {
@@ -278,6 +408,7 @@ def main():
     build_bronze(con, args.data)
     build_silver(con)
     build_gold(con)
+    build_position_tables(con)
     check_keys(con)
     con.close()
 
