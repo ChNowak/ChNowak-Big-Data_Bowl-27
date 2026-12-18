@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Combine drill replays: extreme reps</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-1: #ffffff; --surface-2: #f6f6f6;
+  --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e6e6e6; --border: #d9d9d9;
+  --ball: #f47230;
+}
+@media (prefers-color-scheme: dark) {
+  .viz-root {
+    color-scheme: dark;
+    --surface-1: #191919; --surface-2: #232323;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #2e2e2e; --border: #3a3a3a;
+    --ball: #e76624;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--surface-1); color: var(--text-primary);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 40px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.sub { color: var(--text-secondary); margin: 0 0 16px; max-width: 80ch; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; margin-bottom: 12px; }
+.controls label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--text-secondary); }
+select, button { font: inherit; color: var(--text-primary); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+button { cursor: pointer; min-width: 84px; }
+select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+.scrub { flex: 1 1 260px; }
+.scrub input { width: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; color: var(--text-secondary);
+  font-size: 12px; margin-bottom: 16px; }
+.legend .item { display: flex; align-items: center; gap: 6px; }
+.ramp { width: 120px; height: 8px; border-radius: 4px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; }
+.ring { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--text-primary); }
+.row-title { font-size: 15px; font-weight: 600; margin: 20px 0 8px; }
+.row-title span { color: var(--text-secondary); font-weight: 400; font-size: 13px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.panel { margin: 0; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; min-width: 0; }
+.panel header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.who { min-width: 0; }
+.who b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.who small { color: var(--text-secondary); }
+.val { text-align: right; white-space: nowrap; }
+.val b { font-size: 20px; font-variant-numeric: tabular-nums; }
+.val small { color: var(--text-secondary); display: block; }
+canvas { width: 100%; display: block; border-radius: 4px; background: var(--surface-1); }
+.readout { margin-top: 6px; color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+details { margin-top: 28px; }
+summary { cursor: pointer; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+th { color: var(--text-secondary); font-weight: 500; }
+.note { color: var(--text-secondary); font-size: 12px; margin-top: 24px; max-width: 90ch; }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <h1>Combine drill replays: the extremes</h1>
+  <p class="sub">Each panel replays one rep from the NGS combine tracking (10 frames per second). Each player counts once, with their best rep.
+    Panels show the highest and lowest in the chosen metric for that drill, all playing on the same clock and the same scale.</p>
+
+  <div class="controls">
+    <label>Drill <select id="drill"></select></label>
+    <label>Position <select id="group"></select></label>
+    <label>Metric <select id="metric"></select></label>
+    <label>Speed <select id="rate">
+      <option value="0.25">0.25x</option><option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option><option value="2">2x</option></select></label>
+    <button id="play" type="button">Pause</button>
+    <label class="scrub">Time <input id="scrub" type="range" min="0" max="1" step="0.1" value="0"></label>
+  </div>
+
+  <div class="legend" aria-label="Legend">
+    <span class="item">Path colour = speed <canvas class="ramp" id="ramp" width="120" height="8"></canvas>
+      <span id="rampLabel"></span></span>
+    <span class="item"><span class="ring"></span> where the metric peaks</span>
+    <span class="item"><span class="dot" style="background:var(--text-primary)"></span> player</span>
+    <span class="item"><span class="dot" style="background:var(--ball)"></span> ball (when tracked)</span>
+  </div>
+
+  <div id="rows"></div>
+
+  <details>
+    <summary>Table view</summary>
+    <table id="table"></table>
+  </details>
+
+  <p class="note">Positions are in tracking-field yards and are not rotated to a common direction, so panels for
+    different drills are not comparable in orientation. Speed and acceleration use the pipeline's 5-frame smoothed
+    speed. Extreme values can come from tracking glitches as well as real performances: replay the rep before
+    trusting it.</p>
+</main>
+
+<script>
+const DATA = /*DATA*/null;
+const DT = DATA.dt;
+const STEPS = ["#cce3fd","#b6d5f8","#9dc8f7","#84b9f3","#6aabf1","#519ced","#338ced",
+               "#257de0","#2370cd","#1b64be","#1757ac","#0f4a96","#0e3d7e"]; // blue 100..700
+const $ = id => document.getElementById(id);
+const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
+const css = name => getComputedStyle(document.body).getPropertyValue(name).trim();
+
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+function rampColor(u) {            // u in 0..1, magnitude -> one-hue ramp
+  const lo = dark() ? 10 : 2, hi = dark() ? 1 : 12;   // dark: faster = lighter
+  const p = lo + (hi - lo) * Math.min(Math.max(u, 0), 1);
+  const i = Math.floor(p), j = Math.min(i + 1, STEPS.length - 1), f = p - i;
+  const a = hex(STEPS[i]), b = hex(STEPS[j]);
+  return `rgb(${a.map((v, n) => Math.round(v + (b[n] - v) * f)).join(",")})`;
+}
+
+const state = { t: 0, playing: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+                rate: 1, tmax: 1, panels: [], vmax: 1 };
+
+const drills = Object.keys(DATA.drills).sort();
+$("drill").innerHTML = drills.map(d =>
+  `<option value="${d}">${d.replaceAll("_", " ").toLowerCase()} (${DATA.drills[d].n.ALL} players)</option>`).join("");
+const first = drills.includes("FORTY_YARD_DASH") ? "FORTY_YARD_DASH" : drills[0];
+$("drill").value = first;
+
+const GROUP_LABEL = { ALL: "All positions", DL_EDGE: "DL / EDGE" };
+const groupLabel = g => GROUP_LABEL[g] || g;
+function fillGroups() {
+  const d = DATA.drills[$("drill").value], keep = $("group").value;
+  const have = Object.keys(d.metrics).sort((a, b) => a === "ALL" ? -1 : b === "ALL" ? 1 : a.localeCompare(b));
+  $("group").innerHTML = have.map(g => `<option value="${g}">${groupLabel(g)} (${d.n[g]} players)</option>`).join("");
+  $("group").value = have.includes(keep) ? keep : "ALL";
+}
+
+function fillMetrics() {
+  const have = Object.keys(DATA.drills[$("drill").value].metrics[$("group").value]);
+  const keep = $("metric").value;
+  $("metric").innerHTML = have.map(m => `<option value="${m}">${DATA.metrics[m].label}</option>`).join("");
+  if (have.includes(keep)) $("metric").value = keep;
+}
+
+const fmt = (v, dec) => v.toFixed(dec);
+
+function build() {
+  const drill = $("drill").value, m = $("metric").value;
+  const grp = $("group").value;
+  const meta = DATA.metrics[m], slots = DATA.drills[drill].metrics[grp][m];
+  const groups = [["hi", "▲ " + meta.hi], ["lo", "▼ " + meta.lo]];
+  const used = groups.flatMap(([g]) => slots[g]);
+  const reps = used.map(([i]) => DATA.reps[i]);
+
+  // shared view box for the drill
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9, vmax = 1, nmax = 1;
+  for (const r of reps) {
+    nmax = Math.max(nmax, r.f.length);
+    for (const [x, y, s] of r.f) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); vmax = Math.max(vmax, s); }
+  }
+  const swap = (y1 - y0) > (x1 - x0);
+  const [a0, a1, b0, b1] = swap ? [y0, y1, x0, x1] : [x0, x1, y0, y1];
+  let w = a1 - a0 + 4, h = b1 - b0 + 4;
+  const cx = (a0 + a1) / 2, cy = (b0 + b1) / 2;
+  h = Math.max(h, w * 0.3);
+  const view = { cx, cy, w, h, swap };
+  state.vmax = Math.ceil(vmax);
+  state.tmax = (nmax - 1) * DT;
+
+  $("rows").innerHTML = "";
+  state.panels = [];
+  for (const [g, title] of groups) {
+    const row = document.createElement("section");
+    row.innerHTML = `<h2 class="row-title">${title} <span>in ${drill.replaceAll("_", " ").toLowerCase()}, ${grp === "ALL" ? "all positions" : groupLabel(grp)}, of ${slots.of} players</span></h2><div class="grid"></div>`;
+    $("rows").appendChild(row);
+    for (const [i, rank] of slots[g]) {
+      const r = DATA.reps[i];
+      const fig = document.createElement("figure");
+      fig.className = "panel";
+      fig.innerHTML = `<header><div class="who"><b>${r.name}</b><small>${r.pos}, ${r.yr} class, attempt ${r.att}</small></div>
+        <div class="val"><b>${fmt(r.m[m], meta.dec)}</b> <small>${meta.unit}, #${rank} of ${slots.of}</small></div></header>
+        <canvas role="img" aria-label="${r.name}, ${meta.label} ${fmt(r.m[m], meta.dec)} ${meta.unit}, rank ${rank} of ${slots.of}"></canvas>
+        <div class="readout"></div>`;
+      row.querySelector(".grid").appendChild(fig);
+      state.panels.push({ rep: r, m, canvas: fig.querySelector("canvas"), readout: fig.querySelector(".readout"), view });
+    }
+  }
+  $("scrub").max = state.tmax.toFixed(1);
+  $("rampLabel").textContent = `0 to ${state.vmax} mph`;
+  drawRamp();
+  buildTable(groups, slots, m);
+  layout();
+}
+
+function layout() {
+  for (const p of state.panels) {
+    const ratio = Math.min(Math.max(p.view.h / p.view.w, 0.12), 1.1);
+    const cssW = p.canvas.clientWidth || 300, cssH = Math.round(cssW * ratio);
+    const dpr = window.devicePixelRatio || 1;
+    p.canvas.style.height = cssH + "px";
+    p.canvas.width = Math.round(cssW * dpr); p.canvas.height = Math.round(cssH * dpr);
+    p.dpr = dpr; p.cssW = cssW; p.cssH = cssH;
+  }
+  draw();
+}
+
+function draw() {
+  const ink = css("--text-primary"), surf = css("--surface-1"), grid = css("--grid"), ball = css("--ball");
+  const idxNow = Math.floor(state.t / DT + 1e-6);
+  for (const p of state.panels) {
+    const { rep, view, canvas } = p, ctx = canvas.getContext("2d");
+    const n = rep.f.length, k = Math.min(idxNow, n - 1);
+    const sc = Math.min(p.cssW / view.w, p.cssH / view.h);
+    const ox = p.cssW / 2, oy = p.cssH / 2;
+    const px = (x, y) => { const [a, b] = view.swap ? [y, x] : [x, y];
+      return [ox + (a - view.cx) * sc, oy - (b - view.cy) * sc]; };
+    ctx.setTransform(p.dpr, 0, 0, p.dpr, 0, 0);
+    ctx.clearRect(0, 0, p.cssW, p.cssH);
+
+    // 5-yard grid in the long direction
+    ctx.strokeStyle = grid; ctx.lineWidth = 1;
+    const aMin = view.cx - p.cssW / 2 / sc, aMax = view.cx + p.cssW / 2 / sc;
+    ctx.beginPath();
+    for (let a = Math.ceil(aMin / 5) * 5; a <= aMax; a += 5) {
+      const X = ox + (a - view.cx) * sc; ctx.moveTo(X, 0); ctx.lineTo(X, p.cssH);
+    }
+    ctx.stroke();
+    // 5 yd scale bar
+    ctx.strokeStyle = ink; ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(8, p.cssH - 8); ctx.lineTo(8 + 5 * sc, p.cssH - 8); ctx.stroke();
+    ctx.fillStyle = css("--text-secondary"); ctx.font = "11px system-ui";
+    ctx.fillText("5 yd", 8, p.cssH - 12);
+
+    // speed-coloured path up to the current frame
+    ctx.lineCap = "round"; ctx.lineWidth = 3;
+    for (let i = 1; i <= k; i++) {
+      const [x0_, y0_] = px(rep.f[i - 1][0], rep.f[i - 1][1]), [x1_, y1_] = px(rep.f[i][0], rep.f[i][1]);
+      ctx.strokeStyle = rampColor(rep.f[i][2] / state.vmax);
+      ctx.beginPath(); ctx.moveTo(x0_, y0_); ctx.lineTo(x1_, y1_); ctx.stroke();
+    }
+    // start marker
+    const [sx, sy] = px(rep.f[0][0], rep.f[0][1]);
+    ctx.fillStyle = css("--text-secondary"); ctx.fillRect(sx - 3, sy - 3, 6, 6);
+
+    // peak ring once reached
+    const pk = rep.peak[p.m];
+    if (k >= pk) {
+      const [qx, qy] = px(rep.f[pk][0], rep.f[pk][1]);
+      ctx.strokeStyle = ink; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(qx, qy, 7, 0, 7); ctx.stroke();
+    }
+    // ball
+    if (rep.b && rep.b[k]) {
+      const [bx, by] = px(rep.b[k][0], rep.b[k][1]);
+      ctx.fillStyle = ball; ctx.strokeStyle = surf; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(bx, by, 4.5, 0, 7); ctx.fill(); ctx.stroke();
+    }
+    // player
+    const [dx, dy] = px(rep.f[k][0], rep.f[k][1]);
+    ctx.fillStyle = ink; ctx.strokeStyle = surf; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(dx, dy, 5.5, 0, 7); ctx.fill(); ctx.stroke();
+
+    const f = rep.f[k], acc = f[3];
+    p.readout.textContent = `${(k * DT).toFixed(1)} s   ${f[2].toFixed(1)} mph   ${acc >= 0 ? "+" : ""}${acc.toFixed(1)} yd/s²` +
+      (k >= n - 1 ? "   (finished)" : "");
+  }
+  $("scrub").value = Math.min(state.t, state.tmax).toFixed(1);
+}
+
+function drawRamp() {
+  const c = $("ramp"), ctx = c.getContext("2d");
+  for (let x = 0; x < c.width; x++) { ctx.fillStyle = rampColor(x / (c.width - 1)); ctx.fillRect(x, 0, 1, c.height); }
+}
+
+function buildTable(groups, slots, m) {
+  const cols = Object.keys(DATA.metrics);
+  let h = `<tr><th>Group</th><th>Player</th><th>Pos, class</th><th>Rank</th>` +
+    cols.map(c => `<th>${DATA.metrics[c].label} (${DATA.metrics[c].unit})</th>`).join("") + "</tr>";
+  for (const [g, title] of groups) for (const [i, rank] of slots[g]) {
+    const r = DATA.reps[i];
+    h += `<tr><td>${title}</td><td>${r.name}</td><td>${r.pos}, ${r.yr}</td><td>#${rank}</td>` +
+      cols.map(c => `<td>${fmt(r.m[c], DATA.metrics[c].dec)}</td>`).join("") + "</tr>";
+  }
+  $("table").innerHTML = h;
+}
+
+let last = null;
+function tick(now) {
+  if (last !== null && state.playing) {
+    state.t += (now - last) / 1000 * state.rate;
+    if (state.t > state.tmax + 0.8) state.t = 0;
+    draw();
+  }
+  last = now;
+  requestAnimationFrame(tick);
+}
+
+function setPlaying(on) { state.playing = on; $("play").textContent = on ? "Pause" : "Play"; }
+$("play").onclick = () => { if (!state.playing && state.t >= state.tmax) state.t = 0; setPlaying(!state.playing); };
+$("rate").onchange = e => state.rate = +e.target.value;
+$("scrub").oninput = e => { setPlaying(false); state.t = +e.target.value; draw(); };
+$("drill").onchange = () => { fillGroups(); fillMetrics(); state.t = 0; build(); };
+$("group").onchange = () => { fillMetrics(); state.t = 0; build(); };
+$("metric").onchange = () => { state.t = 0; build(); };
+addEventListener("resize", layout);
+addEventListener("keydown", e => { if (e.code === "Space" && !/SELECT|INPUT|BUTTON/.test(e.target.tagName)) { e.preventDefault(); $("play").click(); } });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { drawRamp(); draw(); });
+
+fillGroups(); fillMetrics(); setPlaying(state.playing); build();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
